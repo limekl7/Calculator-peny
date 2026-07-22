@@ -11,13 +11,16 @@ from tkinter import filedialog, messagebox, ttk
 from by_calendar import calendar_status_message, fetch_calendar, get_calendar
 from calc_engine import ActualPayment, CalcResult, PlannedPayment, calculate
 from excel_export import export_to_excel
+from word_export import export_to_word
 from io_utils import (
-    export_input_template,
+    delete_named_data,
+    import_excel_input,
     import_table_from_excel,
-    load_project,
+    list_saved_data,
+    load_named_data,
     parse_date,
     parse_decimal,
-    save_project,
+    save_named_data,
 )
 from widgets import (
     DataTable,
@@ -60,11 +63,12 @@ class CalculatorApp(tk.Tk):
         ttk.Button(bar, text="Пример", command=self.load_sample).pack(side="left", padx=3)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(bar, text="Импорт Excel", command=self.import_excel).pack(side="left", padx=3)
-        ttk.Button(bar, text="Шаблон Excel", command=self.export_template).pack(side="left", padx=3)
-        ttk.Button(bar, text="Экспорт результата", command=self.do_export).pack(side="left", padx=3)
+        ttk.Button(bar, text="Экспорт в Excel", command=self.do_export).pack(side="left", padx=3)
+        ttk.Button(bar, text="Экспорт в Word", command=self.do_export_word).pack(side="left", padx=3)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
-        ttk.Button(bar, text="Сохранить проект", command=self.save_project).pack(side="left", padx=3)
-        ttk.Button(bar, text="Открыть проект", command=self.open_project).pack(side="left", padx=3)
+        ttk.Button(bar, text="Сохранить данные", command=self.save_data).pack(side="left", padx=3)
+        ttk.Button(bar, text="Загрузить данные", command=self.load_data).pack(side="left", padx=3)
+        ttk.Button(bar, text="Удалить сохранение", command=self.delete_data).pack(side="left", padx=3)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(bar, text="Обновить календарь РБ", command=self.refresh_calendars).pack(side="left", padx=3)
 
@@ -262,7 +266,7 @@ class CalculatorApp(tk.Tk):
                 ("total", "ИТОГО", 88, "e"),
                 ("principal", "Долг", 76, "e"),
                 ("penalty", "Пеня", 76, "e"),
-                ("prepay", "Аванс", 76, "e"),
+                ("prepay", "Аванс USD", 76, "e"),
                 ("desc", "Комментарий", 220, "w"),
             ],
             height=18,
@@ -445,7 +449,9 @@ class CalculatorApp(tk.Tk):
             f"Проверка BYN: {r.total_planned_byn:.2f} − {r.total_paid_byn:.2f} = "
             f"{r.total_planned_byn - r.total_paid_byn:.2f}"
         )
-        if r.prepayment_byn > 0:
+        if r.prepayment_usd > 0:
+            recon += f"  |  Нераспределённый аванс: {r.prepayment_usd:.2f} USD ({r.prepayment_byn:.2f} BYN)"
+        elif r.prepayment_byn > 0:
             recon += f"  |  Нераспределённый аванс: {r.prepayment_byn:.2f} BYN"
         self.recon_var.set(recon)
 
@@ -502,7 +508,7 @@ class CalculatorApp(tk.Tk):
                 f"{r.total_claim_byn:,.2f}".replace(",", " "),
                 f"{r.debt_byn:,.2f}".replace(",", " "),
                 f"{r.total_penalty_byn:,.2f}".replace(",", " "),
-                f"{r.prepayment_byn:,.2f}".replace(",", " ") if r.prepayment_byn else "—",
+                f"{r.prepayment_usd:,.2f}".replace(",", " ") if r.prepayment_usd else "—",
                 "долг + пеня на дату расчёта",
             ),
         )
@@ -526,7 +532,9 @@ class CalculatorApp(tk.Tk):
             f"  Оплачено (BYN):          {r.total_paid_byn:>12.2f}  (экв. {r.total_paid_usd:.2f} USD)",
             f"  Остаток (BYN):           {r.debt_byn:>12.2f}",
         ]
-        if r.prepayment_byn > 0:
+        if r.prepayment_usd > 0:
+            lines.append(f"  Нераспред. аванс (USD):  {r.prepayment_usd:>12.2f}  ({r.prepayment_byn:.2f} BYN)")
+        elif r.prepayment_byn > 0:
             lines.append(f"  Нераспред. аванс (BYN):  {r.prepayment_byn:>12.2f}")
         if r.debt_usd_equiv and r.rate_on_calc_date:
             lines += [
@@ -615,13 +623,19 @@ class CalculatorApp(tk.Tk):
             sheets = wb.sheetnames
             wb.close()
 
-            if "Плановые" in sheets or "Оплаты" in sheets:
-                if "Плановые" in sheets:
-                    rows = import_table_from_excel(path, "Плановые")
-                    self.planned_table.set_rows([(r[0], r[1], r[2] if len(r) > 2 else "") for r in rows])
-                if "Оплаты" in sheets:
-                    rows = import_table_from_excel(path, "Оплаты")
-                    self.actual_table.set_rows([(r[0], r[1], r[2] if len(r) > 2 else "") for r in rows])
+            if "Ввод данных" in sheets or "Плановые" in sheets or "Оплаты" in sheets:
+                data = import_excel_input(path)
+                for k, v in data.get("contract", {}).items():
+                    if k in self.vars and v:
+                        self.vars[k].set(v)
+                if data.get("planned"):
+                    self.planned_table.set_rows([
+                        (r[0], r[1], r[2] if len(r) > 2 else "") for r in data["planned"]
+                    ])
+                if data.get("actual"):
+                    self.actual_table.set_rows([
+                        (r[0], r[1], r[2] if len(r) > 2 else "") for r in data["actual"]
+                    ])
             else:
                 dlg = _SheetPicker(self, sheets)
                 self.wait_window(dlg)
@@ -636,18 +650,11 @@ class CalculatorApp(tk.Tk):
                 table = self.planned_table if target else self.actual_table
                 table.set_rows([(r[0], r[1], r[2] if len(r) > 2 else "") for r in rows])
 
+            self.result = None
+            self.nb.select(0)
             self.status_var.set(f"Импортировано из {path}")
         except Exception as exc:
             messagebox.showerror("Ошибка импорта", str(exc))
-
-    def export_template(self) -> None:
-        path = filedialog.asksaveasfilename(
-            defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")],
-            initialfile="шаблон_ввода.xlsx",
-        )
-        if path:
-            export_input_template(path)
-            messagebox.showinfo("Шаблон", f"Сохранён:\n{path}")
 
     def do_export(self) -> None:
         if not self.result:
@@ -668,45 +675,260 @@ class CalculatorApp(tk.Tk):
                 debtor=self.vars["debtor"].get(),
                 calc_date=parse_date(self.vars["calc_date"].get()),
                 penalty_rate=parse_decimal(self.vars["penalty_rate"].get()),
-                actual_payments=self._last_actual,
+                planned_rows=[tuple(r) for r in self.planned_table.get_rows()],
+                actual_rows=[tuple(r) for r in self.actual_table.get_rows()],
             )
             messagebox.showinfo("Экспорт", f"Сохранено:\n{path}")
         except Exception as exc:
             messagebox.showerror("Ошибка экспорта", str(exc))
 
-    def save_project(self) -> None:
+    def do_export_word(self) -> None:
+        if not self.result:
+            messagebox.showinfo("Экспорт", "Сначала выполните расчёт")
+            return
         path = filedialog.asksaveasfilename(
-            defaultextension=".json", filetypes=[("JSON проект", "*.json")],
-            initialfile="проект_расчета.json",
+            defaultextension=".docx",
+            filetypes=[("Word", "*.docx")],
+            initialfile="расчет_задолженности.docx",
         )
         if not path:
+            return
+        try:
+            export_to_word(
+                path,
+                self.result,
+                calc_date=parse_date(self.vars["calc_date"].get()),
+                penalty_rate=parse_decimal(self.vars["penalty_rate"].get()),
+            )
+            messagebox.showinfo("Экспорт", f"Сохранено:\n{path}")
+        except Exception as exc:
+            messagebox.showerror("Ошибка экспорта", str(exc))
+
+    def save_data(self) -> None:
+        dlg = _SaveDataDialog(self)
+        self.wait_window(dlg)
+        if not dlg.confirmed or not dlg.name:
             return
         data = {
             "contract": {k: v.get() for k, v in self.vars.items()},
             "planned": [list(r) for r in self.planned_table.get_rows()],
             "actual": [list(r) for r in self.actual_table.get_rows()],
         }
-        save_project(path, data)
-        self.status_var.set(f"Проект сохранён: {path}")
+        try:
+            entry = save_named_data(dlg.name, data)
+            self.status_var.set(f"Данные сохранены: {entry['name']} ({entry['saved_at']})")
+            messagebox.showinfo("Сохранено", f"«{entry['name']}»\n{entry['saved_at']}")
+        except Exception as exc:
+            messagebox.showerror("Ошибка", str(exc))
 
-    def open_project(self) -> None:
-        path = filedialog.askopenfilename(filetypes=[("JSON проект", "*.json")])
-        if not path:
+    def load_data(self) -> None:
+        dlg = _LoadDataDialog(self)
+        self.wait_window(dlg)
+        if not dlg.selected_id:
             return
         try:
-            data = load_project(path)
+            data = load_named_data(dlg.selected_id)
             for k, v in data.get("contract", {}).items():
                 if k in self.vars:
                     self.vars[k].set(v)
             self.planned_table.set_rows([tuple(r) for r in data.get("planned", [])])
             self.actual_table.set_rows([tuple(r) for r in data.get("actual", [])])
             self.result = None
-            self.status_var.set(f"Проект загружен: {path}")
+            self.nb.select(0)
+            name = data.get("name", dlg.selected_id)
+            self.status_var.set(f"Загружены данные: {name}")
         except Exception as exc:
             messagebox.showerror("Ошибка", str(exc))
 
+    def delete_data(self) -> None:
+        dlg = _DeleteDataDialog(self)
+        self.wait_window(dlg)
+        if dlg.deleted:
+            self.status_var.set(f"Удалено сохранений: {dlg.deleted}")
+
     def _on_close(self) -> None:
         self.destroy()
+
+
+class _SaveDataDialog(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Сохранить данные")
+        self.confirmed = False
+        self.name = ""
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Название сохранения:").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self.var = tk.StringVar()
+        entry = ttk.Entry(frm, textvariable=self.var, width=40)
+        entry.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        entry.focus_set()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Сохранить", style="Accent.TButton", command=self._ok).pack(side="right")
+
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _ok(self) -> None:
+        name = self.var.get().strip()
+        if not name:
+            messagebox.showwarning("Название", "Введите название сохранения", parent=self)
+            return
+        self.name = name
+        self.confirmed = True
+        self.destroy()
+
+
+class _LoadDataDialog(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Загрузить данные")
+        self.selected_id: str | None = None
+        self.geometry("520x340")
+        self.minsize(420, 280)
+        self.transient(parent)
+        self.grab_set()
+
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Выберите сохранение:", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
+
+        tree_frame = ttk.Frame(frm)
+        tree_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(
+            tree_frame,
+            columns=("name", "saved_at"),
+            show="headings",
+            height=10,
+            selectmode="browse",
+        )
+        self.tree.heading("name", text="Название")
+        self.tree.heading("saved_at", text="Дата и время")
+        self.tree.column("name", width=260, anchor="w")
+        self.tree.column("saved_at", width=180, anchor="center")
+        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        self._entries = list_saved_data()
+        for e in self._entries:
+            self.tree.insert("", "end", iid=e["id"], values=(e["name"], e["saved_at"]))
+
+        if self._entries:
+            self.tree.selection_set(self._entries[0]["id"])
+            self.tree.focus(self._entries[0]["id"])
+
+        self.tree.bind("<Double-1>", lambda e: self._load())
+        self.tree.bind("<Return>", lambda e: self._load())
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Удалить", command=self._delete).pack(side="right", padx=6)
+        ttk.Button(btns, text="Загрузить", style="Accent.TButton", command=self._load).pack(side="right")
+
+    def _load(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Выбор", "Выберите сохранение", parent=self)
+            return
+        self.selected_id = sel[0]
+        self.destroy()
+
+    def _delete(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        save_id = sel[0]
+        name = self.tree.item(save_id, "values")[0]
+        if not messagebox.askyesno("Удалить", f"Удалить «{name}»?", parent=self):
+            return
+        delete_named_data(save_id)
+        self.tree.delete(save_id)
+        self._entries = [e for e in self._entries if e["id"] != save_id]
+
+
+class _DeleteDataDialog(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Удалить сохранение")
+        self.deleted = 0
+        self.geometry("520x340")
+        self.minsize(420, 280)
+        self.transient(parent)
+        self.grab_set()
+
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Выберите сохранение для удаления:", style="Title.TLabel").pack(
+            anchor="w", pady=(0, 8),
+        )
+
+        tree_frame = ttk.Frame(frm)
+        tree_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(
+            tree_frame,
+            columns=("name", "saved_at"),
+            show="headings",
+            height=10,
+            selectmode="browse",
+        )
+        self.tree.heading("name", text="Название")
+        self.tree.heading("saved_at", text="Дата и время")
+        self.tree.column("name", width=260, anchor="w")
+        self.tree.column("saved_at", width=180, anchor="center")
+        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        self._entries = list_saved_data()
+        for e in self._entries:
+            self.tree.insert("", "end", iid=e["id"], values=(e["name"], e["saved_at"]))
+
+        if self._entries:
+            self.tree.selection_set(self._entries[0]["id"])
+            self.tree.focus(self._entries[0]["id"])
+
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<Return>", lambda e: self._delete())
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Отмена", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Удалить", style="Accent.TButton", command=self._delete).pack(side="right")
+
+    def _on_double_click(self, event) -> None:
+        row_id = self.tree.identify_row(event.y)
+        if row_id:
+            self.tree.selection_set(row_id)
+            self.tree.focus(row_id)
+        self._delete()
+
+    def _delete(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Выбор", "Выберите сохранение", parent=self)
+            return
+        save_id = sel[0]
+        name = self.tree.item(save_id, "values")[0]
+        if not messagebox.askyesno("Удалить", f"Удалить «{name}»?", parent=self):
+            return
+        delete_named_data(save_id)
+        self.tree.delete(save_id)
+        self._entries = [e for e in self._entries if e["id"] != save_id]
+        self.deleted += 1
+        if not self._entries:
+            messagebox.showinfo("Удалено", "Все сохранения удалены", parent=self)
+            self.destroy()
 
 
 class _SheetPicker(tk.Toplevel):

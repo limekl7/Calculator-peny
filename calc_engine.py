@@ -68,6 +68,19 @@ class ActualPaymentDetail:
 
 
 @dataclass
+class DebtPeriodRow:
+    n: int
+    period_label: str
+    due_label: str
+    plan_usd: Decimal
+    pay_date: Optional[date]
+    pay_byn: Decimal
+    pay_usd: Decimal
+    pay_rate: Decimal
+    remaining_usd: Decimal
+
+
+@dataclass
 class TimelineEvent:
     date: date
     event_type: str
@@ -98,6 +111,28 @@ class CalcResult:
     penalty_rate_pct: Decimal = Decimal("0")
     calendar_sources: dict[int, str] = field(default_factory=dict)
     prepayment_byn: Decimal = Decimal("0")
+    prepayment_usd: Decimal = Decimal("0")
+    debt_period_rows: list[DebtPeriodRow] = field(default_factory=list)
+
+
+_MONTHS_RU = (
+    "", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+)
+
+
+def _period_label(d: date) -> str:
+    return f"{_MONTHS_RU[d.month]} {d.year}"
+
+
+def _apply_prepayment_usd(
+    planned_usd: Decimal, prepayment_usd: Decimal,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Зачёт аванса в USD. Возвращает (usd к начислению, остаток аванса, зачтено USD)."""
+    if prepayment_usd <= 0 or planned_usd <= 0:
+        return planned_usd, prepayment_usd, Decimal("0")
+    applied = min(prepayment_usd, planned_usd)
+    return planned_usd - applied, prepayment_usd - applied, applied
 
 
 def _apply_prepayment(debt: Decimal, prepayment: Decimal) -> tuple[Decimal, Decimal, Decimal]:
@@ -106,6 +141,55 @@ def _apply_prepayment(debt: Decimal, prepayment: Decimal) -> tuple[Decimal, Deci
         return debt, prepayment, Decimal("0")
     applied = min(prepayment, debt)
     return debt - applied, prepayment - applied, applied
+
+
+def _build_debt_period_rows(
+    planned_rows: list[PlannedRow],
+    actual_details: list[ActualPaymentDetail],
+) -> list[DebtPeriodRow]:
+    """Таблица «Сумма основного долга» — последовательное сопоставление периодов и оплат."""
+    pay_idx = 0
+    prepay_usd = Decimal("0")
+    rows: list[DebtPeriodRow] = []
+
+    for i, pr in enumerate(planned_rows, 1):
+        need_usd, prepay_usd, _ = _apply_prepayment_usd(pr.usd, prepay_usd)
+
+        pay_date: Optional[date] = None
+        pay_byn = Decimal("0")
+        pay_usd = Decimal("0")
+        pay_rate = Decimal("0")
+        remaining = need_usd
+
+        if pay_idx < len(actual_details):
+            pd = actual_details[pay_idx]
+            pay_idx += 1
+            pay_date = pd.pay_date
+            pay_byn = pd.byn
+            pay_usd = pd.usd_equiv
+            pay_rate = pd.rate
+            applied = min(pd.usd_equiv, need_usd)
+            remaining = need_usd - applied
+            prepay_usd += pd.usd_equiv - applied
+        else:
+            # как в Расчеты.docx: без привязанной оплаты — полный план периода
+            remaining = pr.usd
+
+        rows.append(
+            DebtPeriodRow(
+                n=i,
+                period_label=_period_label(pr.due_date),
+                due_label=f"до {pr.due_date:%d.%m.%Y}",
+                plan_usd=pr.usd,
+                pay_date=pay_date,
+                pay_byn=pay_byn,
+                pay_usd=pay_usd,
+                pay_rate=pay_rate,
+                remaining_usd=_money(remaining),
+            )
+        )
+
+    return rows
 
 
 def _days_inclusive(start: date, end: date) -> int:
@@ -201,7 +285,7 @@ def calculate(
     events.sort(key=lambda e: (e[0], e[1]))
 
     debt = Decimal("0")
-    prepayment = Decimal("0")
+    prepayment_usd = Decimal("0")
     cumulative_penalty = Decimal("0")
     penalty_started = False
     period_start: Optional[date] = None
@@ -225,7 +309,7 @@ def calculate(
                 description=description,
                 principal_after=_money(debt),
                 penalty_total=_money(cumulative_penalty),
-                prepayment_after=_money(prepayment),
+                prepayment_after=_money(prepayment_usd),
             )
         )
 
@@ -262,16 +346,20 @@ def calculate(
             f"{period_start:%d.%m.%Y}–{end:%d.%m.%Y}, {days} дн.: {formula}",
         )
 
+    accrual_idx = 0
     for ev_date, _, ev_type, amount, desc in events:
         if ev_type == "accrual":
             if penalty_started and period_start is not None:
                 close_period(ev_date - timedelta(days=1), desc)
-            debt += amount
-            debt, prepayment, applied = _apply_prepayment(debt, prepayment)
-            if applied > 0:
-                desc = f"{desc} (зачёт предоплаты {applied} BYN)"
+            pr = result.planned_rows[accrual_idx]
+            accrual_idx += 1
+            net_usd, prepayment_usd, applied_usd = _apply_prepayment_usd(pr.usd, prepayment_usd)
+            accrual_byn = _money(net_usd * pr.rate)
+            debt += accrual_byn
+            if applied_usd > 0:
+                desc = f"{desc} (зачёт аванса {applied_usd:.2f} USD)"
             balance = debt
-            _add_timeline(ev_date, "Начисление", amount, desc)
+            _add_timeline(ev_date, "Начисление", accrual_byn, desc)
             if debt > 0:
                 penalty_started = True
                 period_start = ev_date + timedelta(days=1)
@@ -280,20 +368,28 @@ def calculate(
                 close_period(ev_date, desc)
             to_debt = min(amount, debt)
             debt -= to_debt
-            to_prepay = amount - to_debt
-            prepayment += to_prepay
+            excess_byn = amount - to_debt
+            to_prepay_usd = Decimal("0")
+            if excess_byn > 0:
+                ap_detail = next(
+                    (d for d in result.actual_details if d.pay_date == ev_date and d.byn == amount),
+                    None,
+                )
+                if ap_detail and ap_detail.rate > 0:
+                    to_prepay_usd = _money(excess_byn / ap_detail.rate)
+                prepayment_usd += to_prepay_usd
             balance = debt
-            if to_prepay > 0 and to_debt == 0:
+            if to_prepay_usd > 0 and to_debt == 0:
                 ev_type_label = "Предоплата"
                 desc = (
-                    f"Предоплата {to_prepay} BYN "
-                    f"(остаток аванса {prepayment} BYN)"
+                    f"Предоплата {excess_byn} BYN ({to_prepay_usd:.2f} USD) "
+                    f"(остаток аванса {prepayment_usd:.2f} USD)"
                 )
-            elif to_prepay > 0:
+            elif to_prepay_usd > 0:
                 ev_type_label = "Оплата"
                 desc = (
                     f"Оплата {amount} BYN "
-                    f"(в долг {to_debt}, в аванс {to_prepay} BYN)"
+                    f"(в долг {to_debt}, в аванс {to_prepay_usd:.2f} USD / {excess_byn} BYN)"
                 )
             else:
                 ev_type_label = "Оплата"
@@ -307,15 +403,16 @@ def calculate(
         close_period(calc_date, "Дата расчёта")
 
     result.debt_byn = _money(debt)
-    result.prepayment_byn = _money(prepayment)
+    result.prepayment_usd = _money(prepayment_usd)
+    result.debt_period_rows = _build_debt_period_rows(result.planned_rows, result.actual_details)
     result.total_penalty_byn = _money(cumulative_penalty)
     result.total_claim_byn = _money(result.debt_byn + result.total_penalty_byn)
-
     try:
         result.rate_on_calc_date = _rate(_d(get_usd_rate_safe(calc_date, manual_rates)))
         if result.rate_on_calc_date > 0:
             result.debt_usd_equiv = _money(result.debt_byn / result.rate_on_calc_date)
+            result.prepayment_byn = _money(prepayment_usd * result.rate_on_calc_date)
     except RuntimeError:
-        pass
+        result.prepayment_byn = Decimal("0")
 
     return result
